@@ -1,66 +1,177 @@
-# ClipboardInspector
+# ClipboardInspector v0.2
 
-一个用于检查 Android 系统剪贴板原始 `ClipData` 元数据的诊断工具，重点排查
-**「三星笔记复制图片后，其他 App 无法读取」** 的问题。
+完整的 Android 剪贴板**内容查看与诊断**工具，面向 Samsung Galaxy Tab S9（SM-X810 / Android 16 / API 36 / One UI）排查「剪贴板里的图片 URI 为什么读不到、MIME 为什么不一致」等问题。
 
-- 原生 Java，不使用 Kotlin
-- 不使用 Jetpack Compose
-- 不使用任何第三方依赖
-- `compileSdk = 36`、`minSdk = 26`、`targetSdk = 35`
-- 通过 GitHub Actions 云端编译，本地无需安装 Android Studio、JDK 或 Gradle
-- 输出纯文本诊断报告，可直接复制给开发者分析
+- 原生 Java Activity，无 Kotlin、无 Compose、无第三方依赖
+- 只在用户点击 **Read Clipboard** 时读取一次剪贴板，生成一份 `ClipboardSnapshot`
+- 所有界面与导出报告都来自同一份快照，避免读取过程中剪贴板变化导致数据不一致
+- 不申请 INTERNET / 存储 / 无障碍权限，不使用 Root / Shizuku，不上传任何数据
+- 不写 Logcat 日志（尤其不输出剪贴板内容）
+- GitHub Actions 云端构建 Debug APK，本地无需 Android Studio / JDK / Gradle
 
-> 当前版本：**v0.1**
+> 当前版本：**v0.2**（`versionCode = 2`）
 
 ---
 
-## 功能
+## 一、功能实现状态
 
 | 功能 | 状态 |
 | --- | --- |
-| 读取 `ClipboardManager.hasPrimaryClip()` | 支持 |
-| 读取 `ClipDescription`（label、MIME 数量、全部 MIME） | 支持 |
-| 读取 `ClipDescription` extras（API 31+） | 支持 |
-| 读取 `ClipDescription` timestamp / classification status | 支持 |
-| 读取 `ClipData` item 数量 | 支持 |
-| 每个 item 的 text（长度 + 预览） | 支持 |
-| 每个 item 的 HTML（是否存在 + 长度） | 支持 |
-| 每个 item 的 URI | 支持 |
-| 每个 item 的 Intent（action/data/type/package/component/flags/categories/extras keys） | 支持 |
-| `ContentResolver.getType(uri)` | 支持 |
-| `ContentResolver.getStreamTypes(uri, "*/*")` | 支持 |
-| `checkUriPermission()` 读/写权限检查 | 支持 |
-| `openAssetFileDescriptor(uri, "r")` 与长度信息 | 支持 |
-| `openInputStream()` 实际读取前 32 字节 | 支持 |
-| 文件头识别（PNG / JPEG / GIF / WEBP / PDF / BMP） | 支持 |
-| 记录 `SecurityException`、`FileNotFoundException` 等异常 | 支持 |
-| 导出诊断报告文件 | 下一版本 |
-
-所有 URI 读取都使用 try-with-resources，不会泄漏文件描述符。
-
----
-
-## 安全与隐私
-
-本应用刻意保持最小权限：
-
-- **Manifest 中没有任何 `<uses-permission>`**
-- 只在用户点击 **Read Clipboard** 后读取剪贴板
-- 不做后台监听，不申请无障碍权限，不使用 Root / Shizuku
-- 不读取其他 App 的私有目录
-- 不请求存储权限
-- 不上传任何数据，不写文件，不访问网络
-- 不自动修改或清除剪贴板
-
-**唯一会修改剪贴板的操作是 Copy Report**，并且会先弹出确认对话框。
-如果你还要保留原来的图片，请先不要点击它；可以先把屏幕上的报告截图或手动选中复制。
-
-> 报告可能包含剪贴板文字、`content://` URI 及其临时访问 token。
-> 分享到公开渠道前请自行检查。
+| 真实剪贴板文本完整显示（换行、字符数、UTF-8 字节数、可选中复制） | 已实现 |
+| 完整 HTML 源码显示 + 字符数 / UTF-8 字节数 | 已实现 |
+| HTML 结构分析（html/head/body/p/div/span/img/a/table/style 标签计数） | 已实现 |
+| 提取全部 `img src`、`a href`、CSS `background-image` | 已实现 |
+| URI 识别：`http(s)://`、`content://`、`file://`、`data:image/`、`blob:` | 已实现 |
+| Base64 图片识别（png/jpeg/webp/gif）、长度、解码字节数、魔数校验、安全预览 | 已实现 |
+| HTML 安全预览（去脚本/样式/事件属性/资源 URL，无 WebView、无网络） | 已实现 |
+| 每个 `ClipData.Item` 独立分析（text / html / uri / intent 全部显示） | 已实现 |
+| 实际图片预览（`BitmapFactory` 二次解码 + `inSampleSize` 限内存） | 已实现 |
+| `content://` URI 结构、Provider MIME、Display Name、Size、Stream Types | 已实现 |
+| `openAssetFileDescriptor` / `openInputStream` / `query` 且全部 try-with-resources | 已实现 |
+| `declaredLength` 与 `getLength()` 分开显示（-1 不混淆） | 已实现 |
+| 文件魔数识别：JPEG / PNG / GIF / WEBP / BMP / HEIC/HEIF / PDF / ZIP / Unknown | 已实现 |
+| 前 64 字节 HEX 与真实格式 / Provider MIME / ClipDescription MIME 对照 | 已实现 |
+| MIME 诊断：MIME_MATCH / MIME_MISMATCH / PROVIDER_GENERIC_MIME / MIME_UNDECLARED | 已实现 |
+| 图像诊断：IMAGE_DECODE_SUCCESS / IMAGE_DECODE_FAILED / NOT_AN_IMAGE / UNKNOWN_FILE_FORMAT | 已实现 |
+| URI 诊断：URI_OPEN_SUCCESS / URI_OPEN_FAILED / URI_PERMISSION_GRANTED / URI_PERMISSION_DENIED | 已实现 |
+| `checkUriPermission` 读/写 + persisted grants，且以实际 open 结果为准 | 已实现 |
+| Intent 结构化信息（action/data/type/component/flags/ClipData），不执行 Intent | 已实现 |
+| 7 个分区：Overview / Content / HTML Inspector / Image Inspector / URI Inspector / Diagnostics / Raw Report | 已实现 |
+| `ACTION_CREATE_DOCUMENT` 导出完整纯文本报告 | 已实现 |
+| `ACTION_CREATE_DOCUMENT` 导出 URI 对应原始图片字节流（不转码） | 已实现 |
+| 超大文本/HTML 安全上限，单个 Item 失败不影响其他 Item | 已实现 |
+| 后台剪贴板监听 / 自动上传 / 覆盖剪贴板按钮 | 不提供 |
 
 ---
 
-## 项目结构
+## 二、界面与操作主界面按钮
+
+1. **Read Clipboard**：唯一读取剪贴板的入口；读取后立即生成新快照。
+2. **Export Report**：通过 SAF 保存 `ClipboardInspector_Report.txt`。
+3. **Export Original Image**：通过 SAF 选择保存位置，把原始 URI 数据流逐字节复制，不做任何格式转换。多个 URI 时会先让用户选择 Item。
+4. **Refresh**：用当前快照重建界面，**不会重新读取剪贴板**。
+
+分区标签（横向可滚动）：
+
+- **Overview**：设备信息、ClipboardManager、hasPrimaryClip、ClipDescription、快速状态。
+- **Content**：每个 Item 的完整 Text / HTML / URI / Intent，全部字段独立显示。
+- **HTML Inspector**：结构分析、链接/图片/data URI、Base64 图片、完整源码、安全预览。
+- **Image Inspector**：真实图片预览、魔数、Provider MIME、BitmapFactory 结果与异常。
+- **URI Inspector**：URI 分解、权限、ContentResolver 访问、文件头、长度说明。
+- **Diagnostics**：所有状态码、说明与异常汇总。
+- **Raw Report**：与导出文件一致的完整报告。
+
+选中 TextView 中的文字即可手动复制；**本版本没有任何会覆盖系统剪贴板的按钮**。
+
+---
+
+## 三、隐私与安全
+
+- Manifest 中没有任何 `<uses-permission>`。
+- 没有 WebView；HTML 预览只用经过清洗的 `Html.fromHtml` 文本子集。
+- 预览会删除 `<script>`、`<style>`、iframe/object/embed、事件属性，并把 `src`/`href`/`url()` 改写为无效值，因此不会加载 HTTP/HTTPS、file:// 或 content:// 资源。
+- 原始 HTML 始终完整保存在源码查看区，预览失败不会丢失源码。
+- 报告可能包含剪贴板文本、HTML、`content://` URI 和临时 token，界面顶部有持续可见的隐私警告。
+- 不申请长期 URI 权限，不请求 Root/Shizuku，不读取其他 App 私有目录。
+
+---
+
+## 四、MIME 诊断规则
+
+每个图片 URI 会综合四个来源判断，而不是只看某一个字段：
+
+| 来源 | 示例 |
+| --- | --- |
+| A. ClipDescription MIME | `image/jpeg` |
+| B. `ContentResolver.getType()` | `image/jpeg` 或 `application/octet-stream` |
+| C. 文件魔数 | `FF D8 FF` → JPEG |
+| D. `BitmapFactory.outMimeType` | `image/jpeg` |
+
+特殊规则：
+
+- ClipDescription = `image/jpeg`、Provider MIME = `application/octet-stream`、Magic = JPEG、Bitmap 解码成功
+  → 输出 **PROVIDER_GENERIC_MIME**，并提示「Provider MIME 不准确，但文件实际是有效 JPEG 图片。」
+- 四者一致 → **MIME_MATCH**。
+- `checkUriPermission` 为 DENIED 但 `openInputStream` 成功 → 仍以实际读取结果为准，并备注说明。
+- `declaredLength = -1`（UNKNOWN_LENGTH）与 `afd.getLength()` 分别显示，不混为一谈。
+- Provider MIME 为 `application/octet-stream` 不会被直接判定为「非图片」。
+
+---
+
+## 五、已知测试样本（均已纳入测试说明）
+
+### Sample A — Samsung Smart Capture
+
+| 项目 | 值 |
+| --- | --- |
+| 设备 | SM-X810 |
+| 系统 | Android 16 / SDK 36 |
+| Clip MIME | `image/jpeg` |
+| URI | `content://com.samsung.android.app.smartcapture.fileprovider/cache/capture_temp.jpg` |
+| Provider MIME | `image/jpeg` |
+| URI Read | GRANTED |
+| Magic | `FF D8 FF` |
+| 实际格式 | JPEG |
+| 文件大小 | 18250 bytes |
+| 期望状态 | `MIME_MATCH`、`IMAGE_DECODE_SUCCESS`、`URI_OPEN_SUCCESS` |
+
+### Sample B — Samsung Honeyboard
+
+| 项目 | 值 |
+| --- | --- |
+| Clip MIME | `image/jpeg` |
+| URI | `content://com.samsung.android.honeyboard.provider/root/data/data/com.samsung.android.honeyboard/clipboard/1795720989629/clip?displayName=capture_temp.jpg` |
+| Provider MIME | `application/octet-stream` |
+| URI Read | GRANTED |
+| Magic | `FF D8 FF` |
+| 实际格式 | JPEG |
+| 文件大小 | 2090 bytes |
+| 期望状态 | `PROVIDER_GENERIC_MIME`、`IMAGE_DECODE_SUCCESS`、`URI_OPEN_SUCCESS` |
+
+### Sample C — HTML Clipboard
+
+| 项目 | 值 |
+| --- | --- |
+| Clip MIME | `text/html` |
+| HTML Length | 389 |
+| Text | Empty |
+| URI | NULL |
+| 期望状态 | `HTML_PRESENT`、`HTML_SOURCE_VISIBLE`、`HTML_ANALYSIS_COMPLETED` |
+
+测试方法：在对应来源复制内容 → 打开本 App 前台 → 点击 Read Clipboard → 在 Diagnostics / HTML Inspector / Image Inspector 中核对上述状态，并点击 Export Report 留档。
+
+---
+
+## 六、云端构建与下载
+
+仓库工作流：`.github/workflows/android.yml`
+
+- 触发：`push`、`pull_request`、`workflow_dispatch`
+- JDK 17（Temurin）
+- Android SDK：`platforms;android-36`、`build-tools;35.0.0`、`build-tools;36.0.0`、`platform-tools`
+- Gradle 8.11.1
+- 构建命令：`gradle --no-daemon --stacktrace assembleDebug`
+- 上传 Action：`actions/upload-artifact@v4`
+
+### 下载 APK
+
+1. 打开仓库 Actions 页面，进入成功的 workflow run
+2. 在 Artifacts 区域下载 **`ClipboardInspector-v0.2-debug-apk`**
+3. 解压得到 `app-debug.apk`
+
+Artifact 保留 30 天。
+
+### 安装
+
+```bash
+adb install -r app-debug.apk
+```
+
+或在 One UI 中允许文件管理器「安装未知应用」后点击 APK。最低 Android 8.0（minSdk 26）。
+
+---
+
+## 七、项目结构
 
 ```text
 ClipboardInspector/
@@ -69,7 +180,13 @@ ClipboardInspector/
 │  ├─ build.gradle.kts
 │  └─ src/main/
 │     ├─ AndroidManifest.xml
-│     ├─ java/com/example/clipboardinspector/MainActivity.java
+│     ├─ java/com/example/clipboardinspector/
+│     │  ├─ MainActivity.java          # UI / 快照 / SAF 导出
+│     │  ├─ ClipboardSnapshot.java     # 快照模型与完整报告
+│     │  ├─ ItemSnapshot.java          # 每个 Item 的冻结数据与报告
+│     │  ├─ HtmlAnalysis.java          # HTML 分析与安全预览
+│     │  ├─ UriInspection.java         # URI / 文件 / 图片诊断
+│     │  └─ Util.java                  # 无依赖工具函数
 │     └─ res/values/strings.xml
 ├─ build.gradle.kts
 ├─ gradle.properties
@@ -79,159 +196,25 @@ ClipboardInspector/
 
 ---
 
-## 云端构建
+## 八、已知限制
 
-仓库已配置 `.github/workflows/android.yml`，触发条件：
-
-- `push`
-- `pull_request`
-- `workflow_dispatch`（手动运行）
-
-工作流在 `ubuntu-latest` 上执行：
-
-1. 安装 JDK 17（Temurin）
-2. 安装 Android SDK 36、Build Tools 35/36、platform-tools
-3. 安装 Gradle 8.11.1
-4. 执行 `gradle --no-daemon --stacktrace assembleDebug`
-5. 上传 `app/build/outputs/apk/debug/app-debug.apk`
-
-### 手动触发构建
-
-1. 打开仓库的 **Actions** 页面
-2. 左侧选择 **ClipboardInspector Android Build**
-3. 点击 **Run workflow** → **Run workflow**
-4. 等待 `Build debug APK` 变为绿色
-
-### 下载 APK
-
-1. 打开成功的 workflow run
-2. 页面底部 **Artifacts** 区域
-3. 下载 **`ClipboardInspector-debug-apk`**
-4. 解压 zip，得到 `app-debug.apk`
-
-Artifact 保留 30 天。
+- Android 10+ 要求 App 处于前台且有窗口焦点才能读取剪贴板；本工具不做后台监听。
+- 剪贴板可能在本工具读取前已被其他 App 替换。
+- 安全上限：文本/HTML 各 1,000,000 字符，Base64 解码 8 MB，图片预览最长边 1024 px；超出部分会在报告中明确标记截断。
+- 图片预览使用 `RGB_565` 与 `inSampleSize`，可能丢失透明度/细节；导出原始文件不受影响。
+- 不绕过 provider 权限限制，不提供签名 Release APK。
 
 ---
 
-## 安装
+## 九、版本记录
 
-### 方式一：手机直接安装
+### v0.2
 
-1. 把 `app-debug.apk` 传到手机（USB、网盘、聊天工具均可）
-2. 用文件管理器点击 APK
-3. 如果系统提示，允许该文件管理器「安装未知应用」
-4. 三星 One UI：**设置 → 应用 → 特殊访问 → 安装未知应用**，为对应应用打开开关
-5. 安装完成后打开 **ClipboardInspector**
-
-### 方式二：adb
-
-```bash
-adb install -r app-debug.apk
-```
-
----
-
-## 使用步骤
-
-1. 在**三星笔记**中复制一张图片（或从浏览器复制一张图片）
-2. 打开 **ClipboardInspector**，确保它在前台
-3. 点击 **Read Clipboard**
-4. 等待报告出现，重点查看：
-   - `MIME type count` / MIME 列表
-   - `ClipData item [0]` 的 `URI`
-   - `URI permission` 下的 `checkUriPermission READ`
-   - `ContentResolver access` 下的 `openAssetFileDescriptor` / `openInputStream`
-   - `Intent flags` 是否包含 `GRANT_READ_URI_PERMISSION`
-   - 末尾 `Exceptions` 是否有 `SecurityException`
-5. 需要保存报告时，点击 **Copy Report**，确认后粘贴到备忘录/聊天窗口
-6. 然后换另一种来源（例如浏览器图片）重复 1–5，对比两份报告
-
----
-
-## 如何解读报告（三星笔记图片问题）
-
-### 1. `ClipData: NULL`
-
-- 剪贴板为空，或
-- Android 10+ 的前台焦点限制导致读取被拒绝
-
-请确认点击按钮时 ClipboardInspector 在前台，然后重新复制图片再试。
-
-### 2. MIME 类型只有 `text/plain`
-
-说明三星笔记复制到剪贴板的不是图片 URI，而只是文本/路径。
-这种情况下其他 App 当然拿不到图片，需要三星笔记自身改变复制行为。
-
-### 3. 有 `content://` URI，但 `openAssetFileDescriptor` 抛出 `SecurityException`
-
-这是最常见的原因：**provider 没有把读权限授予其他 App**。
-可以对照检查：
-
-- `checkUriPermission READ: DENIED`
-- `Intent flags` 不包含 `GRANT_READ_URI_PERMISSION`
-- `Exceptions` 中出现 `SecurityException`
-
-剪贴板里的 `content://` URI 只有在复制方通过 `ClipData` / `Intent` 显式授予
-`FLAG_GRANT_READ_URI_PERMISSION` 时，接收方才能读取。若三星笔记没有授予，
-普通 App 无法绕过，这是系统安全模型，不是本工具的 bug。
-
-### 4. `getType()` 返回 `image/*`，但读取失败
-
-说明 provider 认识这个 URI，但当前 UID 没有访问权限，或 URI 已过期。
-重新从三星笔记复制一次，再立即读取。
-
-### 5. `length: -1`
-
-`AssetFileDescriptor.UNKNOWN_LENGTH`，对管道/流式 provider 是正常现象，
-不代表读取失败。以 `openInputStream test: SUCCESS` 和 `first bytes` 为准。
-
-### 6. `first bytes` 显示 `89 50 4E 47` / `FF D8 FF`
-
-分别对应 PNG / JPEG，说明数据确实可读，文件内容也确实是图片。
-
----
-
-## 已知限制
-
-- Android 10+ 要求 App 在前台且拥有窗口焦点时才能读取剪贴板；本工具不做后台监听。
-- 剪贴板可能在本工具读取前被系统或其他 App 替换。
-- 本工具只做诊断，不会、也不能绕过 provider 的权限限制。
-- 只构建 Debug APK，不提供签名 Release APK。
-- `targetSdk = 35`，`compileSdk = 36`；Android 16 设备上按 targetSdk 35 的兼容行为运行。
-- Copy Report 会覆盖系统剪贴板（有确认对话框）。
-- 报告中的 URI 可能包含临时 token，分享前请检查。
-
----
-
-## 常见问题
-
-### Actions 构建失败，提示找不到 `platforms;android-36`
-
-确认 workflow 中的 `sdkmanager --install` 步骤执行成功。本仓库已安装
-`platforms;android-36`、`build-tools;35.0.0`、`build-tools;36.0.0`。
-
-### 安装时提示「应用未安装」或「解析包错误」
-
-- 确认下载的是 `app-debug.apk`，不是 workflow 日志或其他文件
-- 确认手机 Android 版本不低于 8.0（minSdk 26）
-- 卸载旧版本后重试
-
-### 点击 Read Clipboard 没有反应
-
-- 确认 App 在前台，且没有弹出其他窗口抢走焦点
-- 先复制一次内容，再回到 App 点击按钮
-- 查看报告末尾 `Exceptions` 是否有权限异常
-
-### 为什么不用后台自动监听？
-
-Android 10+ 限制后台读取剪贴板；要实现后台监听通常需要无障碍、悬浮窗或
-特殊权限，这与本工具「最小权限、只诊断」的目标冲突。
-
----
-
-## 版本
+- 从「元数据诊断」升级为完整「内容查看 + 诊断」工具
+- 新增 7 分区界面、图片预览、HTML 分析/安全预览、完整报告 SAF 导出、原图字节流导出
+- 新增 Sample A / B / C 测试说明
+- 修复 CI：移除已下线的 `tools` SDK 包（`setup-android@v4`）
 
 ### v0.1
 
 - 首个版本：剪贴板元数据、URI 权限与内容可读性诊断
-- GitHub Actions 云端构建 Debug APK

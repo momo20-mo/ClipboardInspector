@@ -2,553 +2,526 @@ package com.example.clipboardinspector;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ClipData;
-import android.content.ClipDescription;
-import android.content.ClipboardManager;
-import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
-import android.content.UriPermission;
-import android.content.pm.PackageManager;
-import android.content.res.AssetFileDescriptor;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
-import android.os.PersistableBundle;
-import android.os.Process;
+import android.text.TextUtils;
+import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.InputStream;
-import java.text.SimpleDateFormat;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 
 /**
- * Reads the current system clipboard and prints its raw metadata.
- *
- * Design rules:
- *  - Only runs after an explicit button tap.
- *  - Never modifies the clipboard, except the explicit "Copy Report" action,
- *    which asks for confirmation first.
- *  - Never uploads or persists clipboard content.
- *  - Never requests permissions.
+ * Native Java Activity. No clipboard listener, no INTERNET permission, no
+ * background upload, and no clipboard data written to logcat.
  */
 public class MainActivity extends Activity {
 
-    private static final String STATE_REPORT = "report";
-    private static final int MAX_TEXT_PREVIEW = 300;
-    private static final int MAX_VALUE_PREVIEW = 500;
-    private static final int MAX_URI_LENGTH = 1000;
+    private static final int REQ_EXPORT_REPORT = 101;
+    private static final int REQ_EXPORT_IMAGE = 102;
+    private static final String[] SECTIONS = {
+            "Overview", "Content", "HTML Inspector", "Image Inspector",
+            "URI Inspector", "Diagnostics", "Raw Report"
+    };
 
-    private TextView output;
+    /** Survives rotation without re-reading the clipboard. */
+    private static ClipboardSnapshot lastSnapshot;
+
+    private ClipboardSnapshot snapshot;
+    private String currentSection = SECTIONS[0];
+    private Uri pendingImageUri;
+    private String pendingImageName;
+
+    private TextView statusText;
+    private FrameLayout sectionContainer;
     private Button readButton;
-    private Button copyButton;
-    private String report = "";
+    private Button exportReportButton;
+    private Button exportImageButton;
+    private Button refreshButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         final int pad = dp(16);
-
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
         root.setBackgroundColor(Color.WHITE);
+        root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
         title.setText(R.string.app_title);
         title.setTextSize(20);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.BLACK);
-        root.addView(title);
+        root.addView(title, matchWrap());
 
-        TextView hint = new TextView(this);
-        hint.setText(R.string.hint);
-        hint.setTextSize(12);
-        hint.setTextColor(Color.DKGRAY);
-        hint.setPadding(0, dp(4), 0, dp(12));
-        root.addView(hint);
+        TextView privacy = new TextView(this);
+        privacy.setText(R.string.privacy_warning);
+        privacy.setTextSize(11);
+        privacy.setTextColor(Color.rgb(176, 0, 32));
+        privacy.setPadding(0, dp(4), 0, dp(8));
+        root.addView(privacy, matchWrap());
 
-        readButton = new Button(this);
-        readButton.setText(R.string.read_clipboard);
-        root.addView(readButton, matchWrap());
+        statusText = new TextView(this);
+        statusText.setTextSize(12);
+        statusText.setTextColor(Color.DKGRAY);
+        statusText.setText(R.string.empty_state);
+        root.addView(statusText, matchWrap());
 
-        copyButton = new Button(this);
-        copyButton.setText(R.string.copy_report);
-        LinearLayout.LayoutParams copyParams = matchWrap();
-        copyParams.topMargin = dp(4);
-        root.addView(copyButton, copyParams);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        readButton = button(R.string.read_clipboard);
+        exportReportButton = button(R.string.export_report);
+        exportImageButton = button(R.string.export_original_image);
+        refreshButton = button(R.string.refresh);
+        actions.addView(readButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        for (Button b : new Button[]{exportReportButton, exportImageButton, refreshButton}) {
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            p.leftMargin = dp(4);
+            actions.addView(b, p);
+        }
+        HorizontalScrollView actionScroll = new HorizontalScrollView(this);
+        actionScroll.setHorizontalScrollBarEnabled(true);
+        actionScroll.addView(actions, new HorizontalScrollView.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(actionScroll, matchWrap());
 
-        TextView warning = new TextView(this);
-        warning.setText(R.string.copy_warning);
-        warning.setTextSize(11);
-        warning.setTextColor(Color.rgb(176, 0, 32));
-        warning.setPadding(0, dp(4), 0, dp(8));
-        root.addView(warning);
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        for (String section : SECTIONS) {
+            Button tab = new Button(this);
+            tab.setText(section);
+            tab.setTextSize(11);
+            final String selected = section;
+            tab.setOnClickListener(v -> {
+                currentSection = selected;
+                renderSection();
+            });
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            p.leftMargin = dp(2);
+            tabs.addView(tab, p);
+        }
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.addView(tabs, new HorizontalScrollView.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams tabParams = matchWrap();
+        tabParams.topMargin = dp(6);
+        tabParams.bottomMargin = dp(6);
+        root.addView(tabScroll, tabParams);
 
-        output = new TextView(this);
-        output.setTextSize(12);
-        output.setTypeface(Typeface.MONOSPACE);
-        output.setTextIsSelectable(true);
-        output.setTextColor(Color.BLACK);
-        output.setText(R.string.empty_state);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.addView(output, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT,
-                ScrollView.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(scroll, scrollParams);
+        sectionContainer = new FrameLayout(this);
+        sectionContainer.setBackgroundColor(Color.WHITE);
+        root.addView(sectionContainer, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         setContentView(root);
 
-        if (savedInstanceState != null) {
-            String saved = savedInstanceState.getString(STATE_REPORT);
-            if (saved != null && !saved.isEmpty()) {
-                report = saved;
-                output.setText(report);
-            }
-        }
-
         readButton.setOnClickListener(v -> readClipboardAsync());
-        copyButton.setOnClickListener(v -> confirmCopyReport());
+        exportReportButton.setOnClickListener(v -> exportReport());
+        exportImageButton.setOnClickListener(v -> chooseImageForExport());
+        refreshButton.setOnClickListener(v -> refreshView());
 
-        // targetSdk 35 means edge-to-edge is enforced on Android 15+.
-        // Apply system bar insets so the UI is not drawn under the status bar.
         root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(pad + insets.getSystemWindowInsetLeft(),
+            root.setPadding(pad + insets.getSystemWindowInsetLeft(),
                     pad + insets.getSystemWindowInsetTop(),
                     pad + insets.getSystemWindowInsetRight(),
                     pad + insets.getSystemWindowInsetBottom());
             return insets;
         });
         root.requestApplyInsets();
+
+        if (savedInstanceState != null) {
+            String saved = savedInstanceState.getString("report");
+            if (!TextUtils.isEmpty(saved)) {
+                statusText.setText(R.string.restored_report);
+                showPlainText(saved, true);
+            }
+        }
+        if (snapshot == null && lastSnapshot != null) {
+            snapshot = lastSnapshot;
+            statusText.setText(snapshot == null ? R.string.empty_state : R.string.restored_snapshot);
+        }
+        if (snapshot != null) {
+            renderSection();
+        }
     }
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
-        outState.putString(STATE_REPORT, report);
+        outState.putString("report", snapshot == null ? "" : snapshot.toReport());
+        if (pendingImageUri != null) {
+            outState.putString("pendingImageUri", pendingImageUri.toString());
+        }
+        if (pendingImageName != null) {
+            outState.putString("pendingImageName", pendingImageName);
+        }
+    }
+
+    @Override
+    protected void onRestoreInstanceState(Bundle state) {
+        super.onRestoreInstanceState(state);
+        if (state == null) {
+            return;
+        }
+        String uri = state.getString("pendingImageUri");
+        if (uri != null) {
+            pendingImageUri = Uri.parse(uri);
+        }
+        pendingImageName = state.getString("pendingImageName");
+    }
+
+    private Button button(int textRes) {
+        Button b = new Button(this);
+        b.setText(textRes);
+        b.setTextSize(12);
+        return b;
+    }
+
+    private void setBusy(boolean busy) {
+        readButton.setEnabled(!busy);
+        exportReportButton.setEnabled(!busy && snapshot != null);
+        exportImageButton.setEnabled(!busy && snapshot != null);
+        refreshButton.setEnabled(!busy && snapshot != null);
     }
 
     private void readClipboardAsync() {
-        readButton.setEnabled(false);
-        copyButton.setEnabled(false);
-        output.setText(R.string.reading);
-
+        setBusy(true);
+        statusText.setText(R.string.reading);
+        final Context app = getApplicationContext();
         new Thread(() -> {
-            String result;
+            ClipboardSnapshot fresh = null;
+            String fatal = null;
             try {
-                result = buildReport();
+                fresh = ClipboardSnapshot.capture(app);
+                fresh.inspect(app);
             } catch (Throwable t) {
-                result = "FATAL ERROR while reading clipboard:\n" + t;
+                fatal = Util.describe(t);
             }
-            final String finalResult = result;
+            final ClipboardSnapshot result = fresh;
+            final String fatalResult = fatal;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) {
                     return;
                 }
-                report = finalResult;
-                output.setText(report);
-                readButton.setEnabled(true);
-                copyButton.setEnabled(true);
+                setBusy(false);
+                if (result == null) {
+                    statusText.setText("Fatal error: " + fatalResult);
+                    showPlainText("Fatal error while reading clipboard:\n" + fatalResult, false);
+                    return;
+                }
+                snapshot = result;
+                lastSnapshot = result;
+                statusText.setText("Snapshot: " + Util.formatTimestamp(result.capturedAt)
+                        + " | items: " + result.items.size());
+                renderSection();
+                Toast.makeText(this, R.string.snapshot_ready, Toast.LENGTH_SHORT).show();
             });
-        }, "clipboard-inspector").start();
+        }, "clipboard-snapshot").start();
     }
 
-    private String buildReport() {
-        StringBuilder sb = new StringBuilder(4096);
-        List<String> errors = new ArrayList<>();
+    private void refreshView() {
+        if (snapshot == null) {
+            Toast.makeText(this, R.string.nothing_to_show, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        renderSection();
+        Toast.makeText(this, R.string.view_refreshed, Toast.LENGTH_SHORT).show();
+    }
 
-        sb.append("=== ClipboardInspector v0.1 ===\n");
-        sb.append("Generated: ").append(formatTimestamp(System.currentTimeMillis())).append("\n");
-        sb.append("Privacy: this report may contain clipboard text and URI tokens. ")
-                .append("Review it before sharing.\n");
-        appendDeviceInfo(sb);
-        sb.append("\n");
+    private void renderSection() {
+        if (snapshot == null) {
+            showPlainText(getString(R.string.empty_state), false);
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(0, dp(4), 0, dp(12));
 
-        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (cm == null) {
-            sb.append("--- Clipboard metadata ---\n");
-            sb.append("ClipboardManager: NULL (unexpected)\n");
-            appendErrors(sb, errors);
-            return sb.toString();
+        switch (currentSection) {
+            case "Content":
+                addText(content, snapshot.toContentText(), false);
+                for (ItemSnapshot item : snapshot.items) {
+                    addItemImages(content, item);
+                }
+                break;
+            case "HTML Inspector":
+                addText(content, snapshot.toHtmlText(), false);
+                addHtmlPreviews(content);
+                break;
+            case "Image Inspector":
+                addText(content, snapshot.toImageText(), false);
+                for (ItemSnapshot item : snapshot.items) {
+                    if (item.uriInspection != null && item.uriInspection.bitmap != null) {
+                        addImage(content, "Item[" + item.index + "] decoded preview",
+                                item.uriInspection.bitmap);
+                    }
+                }
+                break;
+            case "URI Inspector":
+                addText(content, snapshot.toUriText(), false);
+                break;
+            case "Diagnostics":
+                addText(content, snapshot.toDiagnosticsText(), false);
+                break;
+            case "Raw Report":
+                addText(content, snapshot.toReport(), true);
+                break;
+            case "Overview":
+            default:
+                addText(content, snapshot.toOverviewText(), false);
+                break;
         }
 
-        sb.append("--- Clipboard metadata ---\n");
-        sb.append("ClipboardManager: ").append(cm.getClass().getName()).append("\n");
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        sectionContainer.removeAllViews();
+        sectionContainer.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
 
-        boolean hasClip = false;
-        try {
-            hasClip = cm.hasPrimaryClip();
-            sb.append("Has primary clip: ").append(hasClip).append("\n");
-        } catch (Exception e) {
-            errors.add("hasPrimaryClip: " + describe(e));
-            sb.append("Has primary clip: ERROR\n");
+    private void showPlainText(String text, boolean monospace) {
+        ScrollView scroll = new ScrollView(this);
+        TextView view = new TextView(this);
+        view.setText(text == null ? "" : text);
+        view.setTextIsSelectable(true);
+        view.setTextSize(12);
+        view.setTextColor(Color.BLACK);
+        if (monospace) {
+            view.setTypeface(Typeface.MONOSPACE);
         }
+        scroll.addView(view, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        sectionContainer.removeAllViews();
+        sectionContainer.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
 
-        ClipDescription description = null;
-        try {
-            description = cm.getPrimaryClipDescription();
-            sb.append("Primary ClipDescription: ")
-                    .append(description == null ? "NULL" : "present").append("\n");
-        } catch (Exception e) {
-            errors.add("getPrimaryClipDescription: " + describe(e));
-            sb.append("Primary ClipDescription: ERROR\n");
+    private void addText(LinearLayout parent, String text, boolean monospace) {
+        TextView view = new TextView(this);
+        view.setText(text == null ? "" : text);
+        view.setTextIsSelectable(true);
+        view.setTextSize(12);
+        view.setTextColor(Color.BLACK);
+        if (monospace) {
+            view.setTypeface(Typeface.MONOSPACE);
         }
+        parent.addView(view, matchWrap());
+    }
 
-        ClipData clip = null;
-        try {
-            clip = cm.getPrimaryClip();
-            sb.append("Primary ClipData: ")
-                    .append(clip == null ? "NULL" : "present").append("\n");
-        } catch (Exception e) {
-            errors.add("getPrimaryClip: " + describe(e));
-            sb.append("Primary ClipData: ERROR\n");
+    private void addItemImages(LinearLayout parent, ItemSnapshot item) {
+        if (item.uriInspection != null && item.uriInspection.bitmap != null) {
+            addImage(parent, "Item[" + item.index + "] image preview",
+                    item.uriInspection.bitmap);
         }
-
-        if (description == null && clip != null) {
-            description = clip.getDescription();
-            if (description != null) {
-                sb.append("Note: getPrimaryClipDescription() was NULL; ")
-                        .append("using ClipData.getDescription().\n");
+        if (item.htmlAnalysis != null) {
+            for (int i = 0; i < item.htmlAnalysis.base64Images.size()
+                    && i < HtmlAnalysis.MAX_BASE64_PREVIEWS; i++) {
+                HtmlAnalysis.HtmlImageInfo info = item.htmlAnalysis.base64Images.get(i);
+                if (info.preview != null) {
+                    addImage(parent, "Item[" + item.index + "] data:image preview "
+                            + (i + 1) + " (" + info.mime + ")", info.preview);
+                }
             }
         }
+    }
 
-        sb.append("\n--- ClipDescription ---\n");
-        if (description == null) {
-            sb.append("ClipDescription: NULL\n");
-        } else {
-            appendDescription(sb, description, errors);
-        }
-
-        sb.append("\n--- ClipData ---\n");
-        if (clip == null) {
-            sb.append("ClipData: NULL\n");
-            if (!hasClip) {
-                sb.append("The clipboard is empty.\n");
-            } else {
-                sb.append("The clipboard reports a primary clip, but ClipData is not readable.\n");
-                sb.append("On Android 10+, the app must be in the foreground with window focus.\n");
-            }
-            appendErrors(sb, errors);
-            return sb.toString();
-        }
-
-        sb.append("Item count: ").append(clip.getItemCount()).append("\n");
-
-        for (int i = 0; i < clip.getItemCount(); i++) {
-            ClipData.Item item = clip.getItemAt(i);
-            sb.append("\n--- ClipData item [").append(i).append("] ---\n");
-            if (item == null) {
-                sb.append("Item: NULL\n");
+    private void addHtmlPreviews(LinearLayout parent) {
+        for (ItemSnapshot item : snapshot.items) {
+            if (item.htmlNull || item.htmlAnalysis == null) {
                 continue;
             }
-            appendItem(sb, item, errors);
-        }
+            TextView label = new TextView(this);
+            label.setText("Item[" + item.index + "] safe HTML preview (text subset):");
+            label.setTextColor(Color.rgb(20, 60, 140));
+            label.setTypeface(Typeface.DEFAULT_BOLD);
+            label.setTextSize(12);
+            parent.addView(label, matchWrap());
 
-        appendErrors(sb, errors);
-        return sb.toString();
-    }
+            TextView preview = new TextView(this);
+            preview.setText(item.htmlAnalysis.safePreview);
+            preview.setTextIsSelectable(true);
+            preview.setTextSize(12);
+            preview.setTextColor(Color.BLACK);
+            parent.addView(preview, matchWrap());
 
-    private void appendDeviceInfo(StringBuilder sb) {
-        sb.append("Device: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL)
-                .append(" (").append(Build.DEVICE).append("), brand=")
-                .append(Build.BRAND).append("\n");
-        sb.append("Android: ").append(Build.VERSION.RELEASE)
-                .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
-        sb.append("Build ID: ").append(Build.ID)
-                .append(", incremental: ").append(Build.VERSION.INCREMENTAL).append("\n");
-        sb.append("Fingerprint: ").append(Build.FINGERPRINT).append("\n");
-    }
-
-    private void appendDescription(StringBuilder sb, ClipDescription desc, List<String> errors) {
-        CharSequence label = desc.getLabel();
-        sb.append("Label: ")
-                .append(label == null ? "NULL" : preview(label.toString(), MAX_VALUE_PREVIEW))
-                .append("\n");
-
-        int count = desc.getMimeTypeCount();
-        sb.append("MIME type count: ").append(count).append("\n");
-        for (int i = 0; i < count; i++) {
-            sb.append("  [").append(i).append("] ").append(desc.getMimeType(i)).append("\n");
-        }
-        if (count == 0) {
-            sb.append("  (none)\n");
-        }
-
-        sb.append("Has MIME image/*: ").append(desc.hasMimeType("image/*")).append("\n");
-        sb.append("Has MIME text/*: ").append(desc.hasMimeType("text/*")).append("\n");
-
-        try {
-            String[] imageTypes = desc.filterMimeTypes("image/*");
-            sb.append("filterMimeTypes(image/*): ")
-                    .append(imageTypes == null ? "NULL" : join(imageTypes)).append("\n");
-        } catch (Exception e) {
-            errors.add("filterMimeTypes: " + describe(e));
-            sb.append("filterMimeTypes(image/*): ERROR\n");
-        }
-
-        sb.append("Timestamp: ").append(desc.getTimestamp())
-                .append(" (").append(formatTimestamp(desc.getTimestamp())).append(")\n");
-
-        if (Build.VERSION.SDK_INT >= 31) {
-            sb.append("Classification status: ")
-                    .append(desc.getClassificationStatus()).append("\n");
-
-            PersistableBundle extras = desc.getExtras();
-            if (extras == null) {
-                sb.append("Extras: NULL\n");
-            } else {
-                sb.append("Extras: ").append(extras.size()).append(" key(s)\n");
-                Set<String> keys = extras.keySet();
-                for (String key : keys) {
-                    Object value;
-                    try {
-                        value = extras.get(key);
-                    } catch (Exception e) {
-                        value = "<error: " + e.getClass().getSimpleName() + ">";
-                    }
-                    sb.append("  ").append(key).append(" = ")
-                            .append(preview(String.valueOf(value), MAX_VALUE_PREVIEW))
-                            .append("\n");
-                }
-            }
-        } else {
-            sb.append("Extras: not available before API 31\n");
+            addItemImages(parent, item);
         }
     }
 
-    private void appendItem(StringBuilder sb, ClipData.Item item, List<String> errors) {
-        CharSequence text = item.getText();
-        if (text == null) {
-            sb.append("Text: NULL\n");
-        } else {
-            sb.append("Text length: ").append(text.length()).append("\n");
-            sb.append("Text preview: ")
-                    .append(preview(text.toString(), MAX_TEXT_PREVIEW)).append("\n");
-        }
+    private void addImage(LinearLayout parent, String label, Bitmap bitmap) {
+        TextView caption = new TextView(this);
+        caption.setText(label);
+        caption.setTextSize(11);
+        caption.setTextColor(Color.DKGRAY);
+        parent.addView(caption, matchWrap());
 
-        try {
-            String html = item.getHtmlText();
-            if (html == null) {
-                sb.append("HTML: NULL\n");
-            } else {
-                sb.append("HTML: present, length=").append(html.length()).append("\n");
-            }
-        } catch (Exception e) {
-            errors.add("getHtmlText: " + describe(e));
-            sb.append("HTML: ERROR\n");
-        }
-
-        Uri uri = item.getUri();
-        if (uri == null) {
-            sb.append("URI: NULL\n");
-        } else {
-            inspectUri(uri, sb, errors);
-        }
-
-        Intent intent = item.getIntent();
-        if (intent == null) {
-            sb.append("Intent: NULL\n");
-        } else {
-            appendIntent(sb, intent);
-        }
+        ImageView image = new ImageView(this);
+        image.setImageBitmap(bitmap);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setAdjustViewBounds(true);
+        LinearLayout.LayoutParams params = matchWrap();
+        params.height = dp(300);
+        parent.addView(image, params);
     }
 
-    private void appendIntent(StringBuilder sb, Intent intent) {
-        sb.append("Intent action: ").append(nullable(intent.getAction())).append("\n");
-        sb.append("Intent data: ").append(nullable(intent.getDataString())).append("\n");
-        sb.append("Intent type: ").append(nullable(intent.getType())).append("\n");
-        sb.append("Intent package: ").append(nullable(intent.getPackage())).append("\n");
-        sb.append("Intent component: ")
-                .append(intent.getComponent() == null
-                        ? "NULL" : intent.getComponent().flattenToString())
-                .append("\n");
-        sb.append("Intent flags: ").append(formatFlags(intent.getFlags())).append("\n");
-        sb.append("Intent flag names: ").append(describeFlags(intent.getFlags())).append("\n");
-
-        Set<String> categories = intent.getCategories();
-        if (categories == null || categories.isEmpty()) {
-            sb.append("Intent categories: NULL\n");
-        } else {
-            sb.append("Intent categories: ").append(categories).append("\n");
+    private void exportReport() {
+        if (snapshot == null) {
+            Toast.makeText(this, R.string.nothing_to_show, Toast.LENGTH_SHORT).show();
+            return;
         }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, "ClipboardInspector_Report.txt");
+        startActivityForResult(intent, REQ_EXPORT_REPORT);
+    }
 
-        Bundle extras = intent.getExtras();
-        if (extras == null) {
-            sb.append("Intent extras: NULL\n");
-        } else {
-            sb.append("Intent extras: ").append(extras.size()).append(" key(s)\n");
-            for (String key : extras.keySet()) {
-                sb.append("  ").append(key).append("\n");
+    private void chooseImageForExport() {
+        if (snapshot == null) {
+            Toast.makeText(this, R.string.nothing_to_show, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<Uri> uris = new ArrayList<>();
+        final List<String> labels = new ArrayList<>();
+        for (ItemSnapshot item : snapshot.items) {
+            if (!item.uriNull && item.uri != null) {
+                uris.add(item.uri);
+                labels.add("Item[" + item.index + "] "
+                        + Util.preview(Util.nullable(item.uri.getLastPathSegment()), 80));
             }
         }
-
-        ClipData intentClip = intent.getClipData();
-        if (intentClip != null) {
-            sb.append("Intent ClipData item count: ")
-                    .append(intentClip.getItemCount()).append("\n");
+        if (uris.isEmpty()) {
+            Toast.makeText(this, R.string.no_image_to_export, Toast.LENGTH_SHORT).show();
+            return;
         }
-    }
-
-    private void inspectUri(Uri uri, StringBuilder sb, List<String> errors) {
-        String uriString = uri.toString();
-        sb.append("URI: ").append(preview(uriString, MAX_URI_LENGTH)).append("\n");
-        if (uriString.length() > MAX_URI_LENGTH) {
-            sb.append("URI total length: ").append(uriString.length()).append("\n");
-        }
-        sb.append("Scheme: ").append(nullable(uri.getScheme())).append("\n");
-        sb.append("Authority: ").append(nullable(uri.getAuthority())).append("\n");
-        sb.append("Path: ").append(nullable(uri.getPath())).append("\n");
-        sb.append("Last path segment: ").append(nullable(uri.getLastPathSegment())).append("\n");
-        sb.append("Query: ").append(nullable(uri.getQuery())).append("\n");
-
-        ContentResolver resolver = getContentResolver();
-
-        sb.append("\n--- URI permission ---\n");
-        appendUriPermission(sb, uri, errors);
-
-        sb.append("\n--- ContentResolver access ---\n");
-        try {
-            sb.append("getType(): ").append(nullable(resolver.getType(uri))).append("\n");
-        } catch (Exception e) {
-            errors.add("getType(" + uri + "): " + describe(e));
-            sb.append("getType(): ERROR: ").append(describe(e)).append("\n");
-        }
-
-        try {
-            String[] streamTypes = resolver.getStreamTypes(uri, "*/*");
-            sb.append("getStreamTypes(*/*): ")
-                    .append(streamTypes == null ? "NULL" : join(streamTypes)).append("\n");
-        } catch (Exception e) {
-            errors.add("getStreamTypes(" + uri + "): " + describe(e));
-            sb.append("getStreamTypes(*/*): ERROR: ").append(describe(e)).append("\n");
-        }
-
-        sb.append("openAssetFileDescriptor(\"r\"): ");
-        try (AssetFileDescriptor afd = resolver.openAssetFileDescriptor(uri, "r")) {
-            if (afd == null) {
-                sb.append("NULL descriptor\n");
-            } else {
-                sb.append("SUCCESS\n");
-                sb.append("  declaredLength: ").append(afd.getDeclaredLength()).append("\n");
-                sb.append("  startOffset: ").append(afd.getStartOffset()).append("\n");
-                sb.append("  length: ").append(afd.getLength()).append("\n");
-                sb.append("  fileDescriptor valid: ")
-                        .append(afd.getFileDescriptor() != null
-                                && afd.getFileDescriptor().valid())
-                        .append("\n");
-            }
-        } catch (Exception e) {
-            errors.add("openAssetFileDescriptor(" + uri + "): " + describe(e));
-            sb.append("FAILED: ").append(describe(e)).append("\n");
-        }
-
-        sb.append("openInputStream test: ");
-        try (InputStream in = resolver.openInputStream(uri)) {
-            if (in == null) {
-                sb.append("NULL stream\n");
-            } else {
-                byte[] buffer = new byte[32];
-                int read = in.read(buffer);
-                sb.append("SUCCESS, first read = ").append(read).append(" byte(s)\n");
-                if (read > 0) {
-                    sb.append("  first bytes: ").append(toHex(buffer, read)).append("\n");
-                    sb.append("  detected magic: ").append(detectMagic(buffer, read)).append("\n");
-                }
-            }
-        } catch (Exception e) {
-            errors.add("openInputStream(" + uri + "): " + describe(e));
-            sb.append("FAILED: ").append(describe(e)).append("\n");
-        }
-    }
-
-    private void appendUriPermission(StringBuilder sb, Uri uri, List<String> errors) {
-        int pid = Process.myPid();
-        int uid = Process.myUid();
-        try {
-            int read = checkUriPermission(
-                    uri, pid, uid, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            int write = checkUriPermission(
-                    uri, pid, uid, Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            sb.append("checkUriPermission READ: ").append(permissionToString(read)).append("\n");
-            sb.append("checkUriPermission WRITE: ").append(permissionToString(write)).append("\n");
-        } catch (Exception e) {
-            errors.add("checkUriPermission(" + uri + "): " + describe(e));
-            sb.append("checkUriPermission: ERROR: ").append(describe(e)).append("\n");
-        }
-
-        try {
-            List<UriPermission> persisted = getContentResolver().getPersistedUriPermissions();
-            int matches = 0;
-            for (UriPermission permission : persisted) {
-                if (permission.getUri().equals(uri)) {
-                    matches++;
-                    sb.append("Persisted grant: read=")
-                            .append(permission.isReadPermission())
-                            .append(", write=").append(permission.isWritePermission())
-                            .append("\n");
-                }
-            }
-            sb.append("Persisted grants for this URI: ").append(matches)
-                    .append(" (total persisted grants: ").append(persisted.size())
-                    .append(")\n");
-        } catch (Exception e) {
-            errors.add("getPersistedUriPermissions: " + describe(e));
-            sb.append("Persisted grants: ERROR: ").append(describe(e)).append("\n");
-        }
-    }
-
-    private void confirmCopyReport() {
-        if (report.isEmpty()) {
-            Toast.makeText(this, R.string.nothing_to_copy, Toast.LENGTH_SHORT).show();
+        if (uris.size() == 1) {
+            startImageExport(uris.get(0), suggestedImageName(uris.get(0), 0));
             return;
         }
         new AlertDialog.Builder(this)
-                .setTitle(R.string.copy_dialog_title)
-                .setMessage(R.string.copy_dialog_message)
-                .setPositiveButton(R.string.copy_confirm, (dialog, which) -> copyReport())
+                .setTitle(R.string.pick_image_title)
+                .setItems(labels.toArray(new String[0]), (dialog, which) ->
+                        startImageExport(uris.get(which), suggestedImageName(uris.get(which), which)))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
     }
 
-    private void copyReport() {
-        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (cm == null) {
-            Toast.makeText(this, R.string.clipboard_unavailable, Toast.LENGTH_SHORT).show();
-            return;
+    private String suggestedImageName(Uri uri, int index) {
+        String name = null;
+        if (uri != null) {
+            name = uri.getLastPathSegment();
+            if (name != null) {
+                int query = name.indexOf('?');
+                if (query >= 0) {
+                    name = name.substring(0, query);
+                }
+            }
         }
-        try {
-            cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.report_label), report));
-            Toast.makeText(this, R.string.report_copied, Toast.LENGTH_SHORT).show();
-        } catch (Exception e) {
-            Toast.makeText(this,
-                    "Could not copy report: " + e.getClass().getSimpleName(),
-                    Toast.LENGTH_LONG).show();
+        if (name == null || name.trim().isEmpty()) {
+            name = "clipboard_original_" + index;
         }
+        return Util.safeFileName(name, "clipboard_original_" + index);
     }
 
-    private void appendErrors(StringBuilder sb, List<String> errors) {
-        sb.append("\n--- Exceptions ---\n");
-        if (errors.isEmpty()) {
-            sb.append("None\n");
+    private void startImageExport(Uri source, String name) {
+        pendingImageUri = source;
+        pendingImageName = name;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        String mime = null;
+        if (snapshot != null) {
+            for (ItemSnapshot item : snapshot.items) {
+                if (!item.uriNull && item.uri != null && item.uri.equals(source)
+                        && item.uriInspection != null) {
+                    mime = item.uriInspection.providerMime;
+                    break;
+                }
+            }
+        }
+        intent.setType(mime == null || mime.trim().isEmpty() ? "*/*" : mime);
+        intent.putExtra(Intent.EXTRA_TITLE, name);
+        startActivityForResult(intent, REQ_EXPORT_IMAGE);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
-        for (int i = 0; i < errors.size(); i++) {
-            sb.append("[").append(i + 1).append("] ").append(errors.get(i)).append("\n");
+        Uri target = data.getData();
+        if (requestCode == REQ_EXPORT_REPORT) {
+            if (snapshot == null) {
+                return;
+            }
+            byte[] bytes = snapshot.toReport().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream out = getContentResolver().openOutputStream(target, "w")) {
+                if (out == null) {
+                    Toast.makeText(this, R.string.export_failed, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                out.write(bytes);
+                out.flush();
+                Toast.makeText(this, R.string.report_saved, Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) {
+                Toast.makeText(this, "Export failed: " + Util.preview(Util.describe(t), 200),
+                        Toast.LENGTH_LONG).show();
+            }
+        } else if (requestCode == REQ_EXPORT_IMAGE) {
+            if (pendingImageUri == null) {
+                Toast.makeText(this, R.string.export_failed, Toast.LENGTH_LONG).show();
+                return;
+            }
+            try (InputStream in = getContentResolver().openInputStream(pendingImageUri);
+                 OutputStream out = getContentResolver().openOutputStream(target, "w")) {
+                if (in == null || out == null) {
+                    Toast.makeText(this, R.string.export_failed, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                byte[] buffer = new byte[Util.COPY_BUFFER];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+                out.flush();
+                Toast.makeText(this, R.string.image_saved, Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) {
+                Toast.makeText(this, "Export failed: " + Util.preview(Util.describe(t), 200),
+                        Toast.LENGTH_LONG).show();
+            }
+            pendingImageUri = null;
+            pendingImageName = null;
         }
     }
 
@@ -560,165 +533,5 @@ public class MainActivity extends Activity {
         return new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-    }
-
-    private static String describe(Exception e) {
-        String message = e.getMessage();
-        String text = e.getClass().getSimpleName()
-                + (message == null || message.isEmpty() ? "" : ": " + message);
-        Throwable cause = e.getCause();
-        if (cause != null) {
-            text += " (cause: " + cause.getClass().getSimpleName()
-                    + (cause.getMessage() == null ? "" : ": " + cause.getMessage()) + ")";
-        }
-        return text;
-    }
-
-    private static String permissionToString(int permission) {
-        return permission == PackageManager.PERMISSION_GRANTED ? "GRANTED" : "DENIED";
-    }
-
-    private static String nullable(String value) {
-        return value == null ? "NULL" : value;
-    }
-
-    private static String preview(String value, int max) {
-        if (value == null) {
-            return "NULL";
-        }
-        String escaped = value
-                .replace("\r", "\\r")
-                .replace("\n", "\\n")
-                .replace("\t", "\\t");
-        if (escaped.length() <= max) {
-            return escaped;
-        }
-        return escaped.substring(0, max)
-                + "... (truncated, total " + value.length() + " chars)";
-    }
-
-    private static String formatTimestamp(long millis) {
-        if (millis <= 0) {
-            return "N/A";
-        }
-        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US)
-                .format(new Date(millis));
-    }
-
-    private static String formatFlags(int flags) {
-        return String.format(Locale.US, "0x%08X (%d)", flags, flags);
-    }
-
-    private static String describeFlags(int flags) {
-        List<String> names = new ArrayList<>();
-        if ((flags & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
-            names.add("GRANT_READ_URI_PERMISSION");
-        }
-        if ((flags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
-            names.add("GRANT_WRITE_URI_PERMISSION");
-        }
-        if ((flags & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
-            names.add("GRANT_PERSISTABLE_URI_PERMISSION");
-        }
-        if ((flags & Intent.FLAG_GRANT_PREFIX_URI_PERMISSION) != 0) {
-            names.add("GRANT_PREFIX_URI_PERMISSION");
-        }
-        if ((flags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) {
-            names.add("ACTIVITY_NEW_TASK");
-        }
-        if ((flags & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0) {
-            names.add("ACTIVITY_CLEAR_TOP");
-        }
-        if ((flags & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0) {
-            names.add("ACTIVITY_SINGLE_TOP");
-        }
-        if ((flags & Intent.FLAG_ACTIVITY_NO_HISTORY) != 0) {
-            names.add("ACTIVITY_NO_HISTORY");
-        }
-        if ((flags & Intent.FLAG_FROM_BACKGROUND) != 0) {
-            names.add("FROM_BACKGROUND");
-        }
-        return names.isEmpty() ? "(none of the common flags)" : joinList(names);
-    }
-
-    private static String join(String[] values) {
-        if (values == null) {
-            return "NULL";
-        }
-        if (values.length == 0) {
-            return "[]";
-        }
-        StringBuilder b = new StringBuilder("[");
-        for (int i = 0; i < values.length; i++) {
-            if (i > 0) {
-                b.append(", ");
-            }
-            b.append(values[i]);
-        }
-        return b.append(']').toString();
-    }
-
-    private static String joinList(List<String> values) {
-        if (values.isEmpty()) {
-            return "(none)";
-        }
-        StringBuilder b = new StringBuilder();
-        for (int i = 0; i < values.size(); i++) {
-            if (i > 0) {
-                b.append(" | ");
-            }
-            b.append(values.get(i));
-        }
-        return b.toString();
-    }
-
-    private static String toHex(byte[] data, int length) {
-        StringBuilder b = new StringBuilder(length * 3);
-        for (int i = 0; i < length; i++) {
-            if (i > 0) {
-                b.append(' ');
-            }
-            int value = data[i] & 0xFF;
-            if (value < 0x10) {
-                b.append('0');
-            }
-            b.append(Integer.toHexString(value).toUpperCase(Locale.US));
-        }
-        return b.toString();
-    }
-
-    private static String detectMagic(byte[] data, int length) {
-        if (length >= 8
-                && (data[0] & 0xFF) == 0x89
-                && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
-                && data[4] == 0x0D && data[5] == 0x0A
-                && data[6] == 0x1A && data[7] == 0x0A) {
-            return "PNG";
-        }
-        if (length >= 3
-                && (data[0] & 0xFF) == 0xFF
-                && (data[1] & 0xFF) == 0xD8
-                && (data[2] & 0xFF) == 0xFF) {
-            return "JPEG";
-        }
-        if (length >= 6
-                && data[0] == 'G' && data[1] == 'I' && data[2] == 'F'
-                && data[3] == '8' && (data[4] == '7' || data[4] == '9')
-                && data[5] == 'a') {
-            return "GIF";
-        }
-        if (length >= 12
-                && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
-                && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
-            return "WEBP";
-        }
-        if (length >= 4
-                && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F') {
-            return "PDF";
-        }
-        if (length >= 2 && data[0] == 'B' && data[1] == 'M') {
-            return "BMP";
-        }
-        return "unknown";
     }
 }

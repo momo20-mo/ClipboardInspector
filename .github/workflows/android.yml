@@ -53,9 +53,9 @@ jobs:
         run: ls -lh app/build/outputs/apk/debug/
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v4
         with:
-          name: ClipboardInspector-debug-apk
+          name: ClipboardInspector-v0.2-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
