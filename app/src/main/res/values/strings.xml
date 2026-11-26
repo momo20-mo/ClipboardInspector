@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ClipboardInspector</string>
+    <string name="app_title">ClipboardInspector v0.1</string>
+    <string name="hint">Tap Read Clipboard while this app is in the foreground. The report stays on this device and is never uploaded.</string>
+    <string name="read_clipboard">Read Clipboard</string>
+    <string name="copy_report">Copy Report</string>
+    <string name="copy_warning">Copy Report replaces the current system clipboard, including the image you are inspecting.</string>
+    <string name="empty_state">No data yet. Tap Read Clipboard.</string>
+    <string name="reading">Reading clipboard...</string>
+    <string name="nothing_to_copy">Nothing to copy yet.</string>
+    <string name="copy_dialog_title">Replace clipboard?</string>
+    <string name="copy_dialog_message">This will replace the current system clipboard with the text report. The original clipboard content will be lost. Continue?</string>
+    <string name="copy_confirm">Copy</string>
+    <string name="report_copied">Report copied to clipboard.</string>
+    <string name="clipboard_unavailable">Clipboard service unavailable.</string>
+    <string name="report_label">ClipboardInspector report</string>
+</resources>
